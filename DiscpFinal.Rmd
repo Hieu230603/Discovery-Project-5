@@ -1,0 +1,883 @@
+---
+title: "Discovery Project"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-08-06"
+---
+
+Actually this code cell is to get the .dat file from setting token which was a real time data..
+```{r}
+library(dplyr)
+library(doBy)
+library(tidyverse)
+library(HIEv)
+library(ggplot2)
+library(lubridate)
+library(ggrepel)
+library(ggpubr)
+
+
+setToken("4pLkuaQShoS48aJ9mxep")
+
+full <- downloadTOA5(filename = "FACE_P0037_RA_CANOPYGREENNESS-FULL_OPEN_L2.dat", tryoffline = TRUE, maxnfiles = 200,
+
+                     dateTimeMethod = "POSIXct")
+
+zoom <- downloadTOA5(filename = "FACE_P0037_RA_CANOPYGREENNESS-ZOOMED_OPEN_L2.dat", tryoffline = TRUE, maxnfiles = 200,
+
+                     dateTimeMethod = "POSIXct")
+
+data_var <- read.csv("~/Desktop/Discp/FACE_MET30MIN_20130701-20250804.csv")
+
+head(zoom)
+
+head(data_var)
+```
+
+
+
+
+
+Then after that, Here's the code runned by newdata.csv which is the merged file..
+```{r}
+# merge_face_data.R
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(lubridate)
+  library(HIEv)
+})
+
+met_path <- "FACE_MET30MIN_20130701-20250804.csv"
+
+
+HIEv::setToken("4pLkuaQShoS48aJ9mxep")
+
+
+fname_full <- "FACE_P0037_RA_CANOPYGREENNESS-FULL_OPEN_L2.dat"
+fname_zoom <- "FACE_P0037_RA_CANOPYGREENNESS-ZOOMED_OPEN_L2.dat"
+
+
+tz_use <- "UTC"   # change if your project uses a local site TZ
+
+
+
+normalize_ts <- function(df, tz = "UTC") {
+  
+  cand <- intersect(names(df),
+                    c("DateTime","TIMESTAMP","timestamp","datetime","DATE_TIME","date","time"))
+  if (length(cand) == 0) {
+    stop("No timestamp column found in the provided data frame.")
+  }
+  tscol <- cand[1]
+
+  
+  if (inherits(df[[tscol]], "POSIXt")) {
+    dt <- lubridate::force_tz(df[[tscol]], tzone = tz)
+  } else {
+    x <- as.character(df[[tscol]])
+    
+    dt <- suppressWarnings(lubridate::parse_date_time(
+      x, orders = c("d/m/y H:M:S", "d/m/y H:M", "Y-m-d H:M:S", "Y-m-d H:M"),
+      tz = tz
+    ))
+    
+    need <- is.na(dt)
+    if (any(need)) {
+      dt_only <- suppressWarnings(lubridate::parse_date_time(
+        x[need], orders = c("d/m/y", "Y-m-d"), tz = tz
+      ))
+      dt[need] <- dt_only
+    }
+  }
+
+  df <- df %>% mutate(DateTime = dt) %>% filter(!is.na(DateTime))
+  df <- df %>% mutate(DateTime30 = HIEv::nearestTimeStep(DateTime, nminutes = 30, align = "floor"))
+  df
+}
+
+message("Downloading phenocam data from HIEv (or using cached if available)…")
+full_raw <- HIEv::downloadTOA5(
+  filename = fname_full, tryoffline = TRUE, maxnfiles = 200, dateTimeMethod = "POSIXct"
+)
+zoom_raw <- HIEv::downloadTOA5(
+  filename = fname_zoom, tryoffline = TRUE, maxnfiles = 200, dateTimeMethod = "POSIXct"
+)
+
+message("Normalizing timestamps on phenocam data…")
+full <- normalize_ts(full_raw, tz = tz_use)
+zoom <- normalize_ts(zoom_raw, tz = tz_use)
+
+message("Reading MET csv: ", met_path)
+met <- readr::read_csv(
+  met_path,
+  col_types = cols(
+    DateTime = col_character(),
+    PAR = col_double(),
+    Fdiff = col_double(),
+    Tair = col_double(),
+    RH = col_double(),
+    VPD = col_double(),
+    Rain = col_double(),
+    SoilWC = col_double(),
+    .default = col_guess()
+  )
+)
+
+message("Normalizing timestamps on MET data…")
+met <- normalize_ts(met, tz = tz_use)
+met_keep <- met %>%
+  select(DateTime30, PAR, Fdiff, Tair, RH, VPD, Rain, SoilWC)
+
+message("Joining MET (30-min) onto phenocam FULL and ZOOM…")
+full_j <- full %>%
+  left_join(met_keep, by = "DateTime30") %>%
+  mutate(view = "FULL")
+
+zoom_j <- zoom %>%
+  left_join(met_keep, by = "DateTime30") %>%
+  mutate(view = "ZOOMED")
+```
+Here We are doing the visuals to capture the parametric pattern..
+
+```{r}
+# packages + flags
+pkgs <- c("tidyverse","lubridate","zoo","scales","ggpubr","GGally","patchwork","factoextra")
+miss <- setdiff(pkgs, rownames(installed.packages()))
+if (length(miss)) try(install.packages(miss, repos = "https://cloud.r-project.org"), silent = TRUE)
+
+suppressPackageStartupMessages({
+  library(tidyverse); library(lubridate); library(zoo); library(scales)
+  has_ggpubr     <- requireNamespace("ggpubr", quietly = TRUE)
+  has_GGally     <- requireNamespace("GGally", quietly = TRUE)
+  has_factoextra <- requireNamespace("factoextra", quietly = TRUE)
+  if (has_ggpubr)     library(ggpubr)
+  if (has_GGally)     library(GGally)
+  if (has_factoextra) library(factoextra)
+})
+set.seed(42)
+
+csv_path <- "newdata.csv"
+if (!file.exists(csv_path)) stop("newdata.csv not found next to this Rmd.")
+
+out_dir <- dirname(csv_path)
+save_png <- function(p, fname, w=10, h=6, dpi=200) {
+  try(ggsave(file.path(out_dir, fname), p, width = w, height = h, dpi = dpi), silent = TRUE)
+}
+```
+
+
+```{r}
+
+raw <- readr::read_csv(csv_path, guess_max = 300000, show_col_types = FALSE)
+
+nm <- names(raw)
+nm[is.na(nm) | nm == ""] <- paste0("X", seq_len(sum(is.na(nm) | nm == "")))
+nm <- make.unique(make.names(nm))
+names(raw) <- nm
+
+dt <- dplyr::coalesce(raw$DateTime30, raw$DateTime)
+if (!inherits(dt, "POSIXct")) {
+  dt <- suppressWarnings(lubridate::ymd_hms(dt, tz = "UTC", quiet = TRUE))
+  bad <- is.na(dt)
+  if (any(bad)) {
+    dt[bad] <- suppressWarnings(parse_date_time(
+      as.character(dplyr::coalesce(raw$DateTime30, raw$DateTime)[bad]),
+      orders = c("Y-m-d H:M:S","Y-m-d H:M","d/m/y H:M:S","d/m/y H:M","Y-m-d","d/m/y"),
+      tz = "UTC"
+    ))
+  }
+}
+raw$DateTime30 <- dt
+raw$Date <- as.Date(raw$DateTime30)
+
+raw <- raw %>%
+  mutate(Ring = suppressWarnings(as.integer(Ring))) %>%
+  filter(Ring %in% c(1,2,3,4)) %>%
+  mutate(RingGroup = if_else(Ring %in% c(1,4), "Elevated", "Ambient"))
+
+diff_candidates <- intersect(names(raw), c("Fdiff","Fdiff.y","Fdiff.x","Fdiff_met"))
+if (length(diff_candidates) == 0) {
+  raw$Fdiff <- NA_real_
+} else {
+  raw <- raw %>% mutate(Fdiff = dplyr::coalesce(!!!rlang::syms(diff_candidates)))
+}
+
+want <- c("DateTime30","Date","Ring","RingGroup","GCC","PAR","Tair","RH","VPD","Rain","SoilWC","Fdiff","view")
+keep <- intersect(want, names(raw))
+df <- raw[, keep, drop = FALSE] %>% filter(is.finite(GCC))
+```
+
+
+```{r}
+
+cutoff_date <- as.POSIXct("2023-04-30 23:59:59", tz = "UTC")
+df_dist <- df %>%
+  mutate(Phase = if_else(DateTime30 <= cutoff_date, "Pre-P (≤ 2023-04-30)", "Post-P (> 2023-04-30)")) %>%
+  filter(!is.na(GCC))
+
+p1 <- ggplot(df_dist, aes(x = RingGroup, y = GCC, fill = RingGroup)) +
+  geom_violin(trim = FALSE, alpha = 0.75) +
+  geom_boxplot(width = 0.13, fill = "white", outlier.shape = NA) +
+  facet_wrap(~ Phase) +
+  scale_fill_manual(values = c("Ambient" = "grey60", "Elevated" = "firebrick")) +
+  labs(title = "GCC distribution by treatment (Pre/Post Phosphorus)", x = "Treatment", y = "GCC") +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "none")
+p1
+save_png(p1, "01_gcc_violin_prepost.png")
+```
+
+
+```{r}
+
+df_season <- df %>%
+  mutate(DoY = yday(DateTime30), Year = factor(year(DateTime30))) %>%
+  filter(!is.na(GCC))
+
+p2 <- ggplot(df_season, aes(x = DoY, y = GCC, color = RingGroup)) +
+  geom_smooth(method = "loess", se = FALSE, span = 0.12) +
+  facet_wrap(~ Year, ncol = 3, scales = "free_y") +
+  scale_color_manual(values = c("Ambient" = "grey40", "Elevated" = "firebrick")) +
+  labs(title = "Seasonal cycle of GCC (LOESS)", x = "Day of Year", y = "GCC", color = "Treatment") +
+  theme_minimal(base_size = 12)
+p2
+save_png(p2, "02_gcc_seasonal_loess.png")
+```
+
+
+```{r}
+
+drivers <- c("PAR","Tair","VPD","SoilWC")
+have <- intersect(drivers, names(df))
+rel <- df %>%
+  select(DateTime30, Ring, RingGroup, GCC, all_of(have)) %>%
+  pivot_longer(cols = all_of(have), names_to = "Driver", values_to = "Value") %>%
+  filter(is.finite(GCC), is.finite(Value))
+
+p3 <- ggplot(rel, aes(x = Value, y = GCC, color = RingGroup)) +
+  geom_point(alpha = 0.2, size = 1) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), se = FALSE) +
+  facet_wrap(~ Driver, scales = "free_x", ncol = 2) +
+  scale_color_manual(values = c("Ambient" = "grey40", "Elevated" = "firebrick")) +
+  labs(title = "GCC vs environmental drivers", x = NULL, y = "GCC", color = "Treatment") +
+  theme_minimal(base_size = 12)
+
+if (exists("has_ggpubr") && isTRUE(has_ggpubr)) {
+  p3 <- p3 + stat_cor(aes(label = after_stat(r.label)), size = 3)
+}
+p3
+save_png(p3, "03_gcc_vs_drivers.png")
+```
+
+
+```{r}
+cal <- df %>%
+  mutate(DoY = yday(Date), Year = year(Date)) %>%
+  group_by(Ring, Year, DoY) %>%
+  summarise(GCC = mean(GCC, na.rm = TRUE), .groups = "drop") %>%
+  filter(is.finite(GCC))
+
+p4 <- ggplot(cal, aes(x = DoY, y = factor(Year), fill = GCC)) +
+  geom_tile() +
+  facet_wrap(~ paste("Ring", Ring), ncol = 2) +
+  scale_fill_viridis_c(option = "C", name = "GCC") +
+  labs(title = "Calendar heatmap of daily mean GCC", x = "Day of Year", y = "Year") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank())
+p4
+save_png(p4, "04_calendar_heatmap_gcc.png")
+
+
+```
+
+This is when trying to do and observe the patterns from clustering on daily features (+ elbow, PCA clusters, timeline)
+```{r}
+
+features <- df %>%
+  mutate(Day = as.Date(DateTime30)) %>%
+  group_by(Day, Ring, RingGroup) %>%
+  summarise(
+    GCC    = mean(GCC,    na.rm = TRUE),
+    PAR    = mean(PAR,    na.rm = TRUE),
+    Tair   = mean(Tair,   na.rm = TRUE),
+    RH     = mean(RH,     na.rm = TRUE),
+    VPD    = mean(VPD,    na.rm = TRUE),
+    SoilWC = mean(SoilWC, na.rm = TRUE),
+    Fdiff  = mean(Fdiff,  na.rm = TRUE),
+    Rain   = sum(Rain,    na.rm = TRUE),
+    .groups = "drop"
+  )
+
+num_cols <- intersect(c("GCC","PAR","Tair","RH","VPD","SoilWC","Fdiff","Rain"), names(features))
+X <- features %>% select(all_of(num_cols)) %>% drop_na()
+
+if (nrow(X) >= 10) {
+  Xsc <- scale(X)
+  kmax <- 6
+  wss <- sapply(1:kmax, function(k) { kmeans(Xsc, centers = k, nstart = 20)$tot.withinss })
+  p_elbow <- tibble(k = 1:kmax, wss = wss) %>%
+    ggplot(aes(k, wss)) + geom_line() + geom_point() +
+    labs(title = "Elbow plot (choose k)", x = "k", y = "Total within-cluster SS") +
+    theme_minimal(base_size = 12)
+  p_elbow
+  save_png(p_elbow, "05a_elbow_plot.png")
+
+  k <- 3
+  km <- kmeans(Xsc, centers = k, nstart = 50)
+
+  features_cl <- features %>%
+    mutate(row_id = row_number()) %>%
+    filter(complete.cases(select(., all_of(num_cols)))) %>%
+    mutate(Cluster = factor(km$cluster))
+
+  pc <- prcomp(Xsc, center = TRUE, scale. = FALSE)
+  pc_df <- as_tibble(pc$x[,1:2]) %>%
+    mutate(Cluster = features_cl$Cluster,
+           RingGroup = features_cl$RingGroup,
+           Day = features_cl$Day)
+
+  p_pca <- ggplot(pc_df, aes(PC1, PC2, color = Cluster, shape = RingGroup)) +
+    geom_point(alpha = 0.7) +
+    labs(title = "Clusters on PCA space", x = "PC1", y = "PC2") +
+    theme_minimal(base_size = 12)
+  p_pca
+  save_png(p_pca, "05b_pca_clusters.png")
+
+  p_timeline <- features_cl %>%
+    count(Day, Cluster) %>%
+    ggplot(aes(Day, n, fill = Cluster)) +
+    geom_col(position = "stack") +
+    labs(title = "Cluster presence over time (daily)", x = "Date", y = "Count") +
+    theme_minimal(base_size = 12)
+  p_timeline
+  save_png(p_timeline, "05c_cluster_timeline.png")
+
+  try(readr::write_csv(features_cl, file.path(out_dir, "daily_features_with_clusters.csv")), silent = TRUE)
+} else {
+  message("Too few complete rows for clustering; skipping clustering plots.")
+}
+
+```
+
+
+```{r}
+
+if (exists("has_GGally") && isTRUE(has_GGally)) {
+  GGally::ggpairs(df %>% select(any_of(c("GCC","PAR","Tair","RH","VPD","SoilWC"))) %>% drop_na())
+}
+
+
+```
+
+```{r}
+
+```
+
+
+
+##############################################################################################
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+zoom <- zoom %>%
+  mutate(
+    Ring = as.character(Ring),  # Ensure Ring is character to compare easily
+    RingGroup = ifelse(Ring %in% c("1", "4"), "Elevated", "Ambient"),
+    DoY = as.integer(format(Date, "%j")),
+    Year = as.factor(format(Date, "%Y"))
+  )
+
+top_gcc <- zoom %>%
+  group_by(Ring) %>%
+  mutate(percentile = ntile(GCC, 10)) %>%
+  filter(percentile == 10)
+
+ggplot(zoom, aes(x = Date, y = GCC, group = Ring, color = RingGroup)) +
+  geom_point(alpha = 0.2) +
+  geom_point(data = top_gcc, aes(x = Date, y = GCC),
+             color = "gold", size = 2, alpha = 0.7) +
+  labs(title = "Highlighting Peak Greenness Periods in Rings",
+       x = "Date", y = "GCC") +
+  theme_minimal()
+
+
+ggplot(zoom, aes(x = RingGroup, y = GCC, fill = RingGroup)) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(width = 0.13, fill = "white", outlier.shape = NA) +
+  labs(
+    title = "GCC Distribution by Treatment Group",
+    x = "Treatment",
+    y = "GCC"
+  ) +
+  scale_fill_manual(values = c("Ambient" = "gray", "Elevated" = "red")) +
+  theme_classic()
+
+
+ggplot(zoom, aes(x = DoY, y = GCC, color = RingGroup)) +
+  geom_smooth(method = "loess", se = FALSE, span = 0.15) +
+  facet_wrap(~Year, ncol = 2) +
+  labs(
+    title = "Seasonal Cycle of GCC by Year and Treatment",
+    x = "Day of Year",
+    y = "GCC"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+
+#### build the seasonal tables
+
+
+
+
+So here is our code which does perform the visuals as intended and verified.
+```{r}
+# ---- packages
+
+pkgs <- c("tidyverse","lubridate","zoo","broom","ggpubr","scales","glue","viridisLite","patchwork")
+to_install <- pkgs[!pkgs %in% installed.packages()[,"Package"]]
+if (length(to_install)) install.packages(to_install, repos = "[https://cloud.r-project.org](https://cloud.r-project.org)")
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+# ---- config
+
+CSV_PATH    <- "newdata.csv"  # same folder as Rmd
+OUT_DIR     <- "r_results"; dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+FIG_DIR     <- file.path(OUT_DIR, "figs"); dir.create(FIG_DIR, showWarnings = FALSE, recursive = TRUE)
+
+FDIFF_FLOOR <- 0.20  # keep rows with diffuse fraction >= 0.20 (if column exists)
+ROLL_DAYS   <- 7     # GCC smoothing
+THR_FRAC    <- 0.98  # window is >= 98% of seasonal max
+
+# optional manual P mapping if no P column exists
+
+P_MAP <- list()  # e.g. list(`1_2019`=1, `2_2019`=0, `1`=1, `2`=0)  # (ring_season) or (ring)
+
+stopifnot(file.exists(CSV_PATH))
+
+# ---- read
+
+df <- readr::read_csv(CSV_PATH, show_col_types = FALSE)
+
+# unify diffuse fraction
+
+fdiff_candidates <- c("Fdiff","Fdiff.x","Fdiff.y","Fdiff_met")
+fdiff_present <- intersect(fdiff_candidates, names(df))
+df <- if (length(fdiff_present) == 0) {
+df %>% mutate(Fdiff_met = NA_real_)
+} else {
+df %>% mutate(Fdiff_met = coalesce(!!!rlang::syms(fdiff_present)))
+}
+
+# parse & basic filter
+
+df <- df %>%
+mutate(
+DateTime30 = lubridate::ymd_hms(DateTime30, quiet = TRUE, tz = "UTC"),
+Ring  = suppressWarnings(as.integer(Ring)),
+Camera = as.character(Camera),
+GCC   = suppressWarnings(as.numeric(GCC)),
+date_local = as_date(DateTime30)
+) %>%
+filter(!is.na(DateTime30), !is.na(Ring), !is.na(GCC), Ring %in% 1:4) %>%
+filter(is.na(Fdiff_met) | Fdiff_met >= FDIFF_FLOOR)
+
+# ---- daily aggregation + rolling GCC
+
+daily <- df %>%
+group_by(Ring, Camera, date_local) %>%
+summarise(
+GCC_daily    = mean(GCC, na.rm = TRUE),
+PAR_daily    = if ("PAR"    %in% names(df)) mean(PAR, na.rm = TRUE) else NA_real_,
+Tair_daily   = if ("Tair"   %in% names(df)) mean(Tair, na.rm = TRUE) else NA_real_,
+SoilWC_daily = if ("SoilWC" %in% names(df)) mean(SoilWC, na.rm = TRUE) else NA_real_,
+Rain_daily   = if ("Rain"   %in% names(df)) sum(Rain, na.rm = TRUE) else NA_real_,
+.groups = "drop"
+) %>%
+arrange(Ring, Camera, date_local) %>%
+group_by(Ring, Camera) %>%
+mutate(GCC_roll = zoo::rollapply(GCC_daily, width = ROLL_DAYS, align = "center",
+FUN = function(x) mean(x, na.rm = TRUE),
+fill = NA, partial = TRUE)) %>%
+ungroup()
+
+# season = Jun → May
+
+daily <- daily %>%
+mutate(
+season_start_year = if_else(month(date_local) >= 6L, year(date_local), year(date_local) - 1L),
+season_label = glue("{season_start_year}–{season_start_year + 1}")
+)
+
+# helper: extract peak window around seasonal max (>= THR_FRAC * max)
+
+extract_window <- function(g) {
+g <- arrange(g, date_local)
+gcc <- g$GCC_roll
+if (all(is.na(gcc))) {
+return(tibble(start_date = as.Date(NA), end_date = as.Date(NA),
+duration_days = NA_integer_, peak_date = as.Date(NA), peak_gcc = NA_real_))
+}
+peak_val <- suppressWarnings(max(gcc, na.rm = TRUE))
+thr <- THR_FRAC * peak_val
+above <- gcc >= thr & is.finite(gcc)
+if (!any(above, na.rm = TRUE)) {
+peak_idx <- which.max(gcc)
+return(tibble(start_date = as.Date(NA), end_date = as.Date(NA),
+duration_days = 0L, peak_date = g$date_local[peak_idx], peak_gcc = peak_val))
+}
+r <- rle(above); ends <- cumsum(r$lengths); starts <- ends - r$lengths + 1
+run_tbl <- tibble(start = starts, end = ends, val = r$values)
+peak_idx <- which.max(gcc)
+rid <- which(run_tbl$start <= peak_idx & run_tbl$end >= peak_idx & run_tbl$val)
+s <- run_tbl$start[rid]; e <- run_tbl$end[rid]
+tibble(start_date = g$date_local[s], end_date = g$date_local[e],
+duration_days = as.integer(e - s + 1),
+peak_date = g$date_local[peak_idx], peak_gcc = peak_val)
+}
+
+summary_tbl <- daily %>%
+group_by(Ring, Camera, season_start_year, season_label) %>%
+group_modify(~ extract_window(.x)) %>%
+ungroup() %>%
+mutate(onset_doy = as.integer(start_date - as.Date(glue("{season_start_year}-06-01"))) + 1L)
+
+# seasonal covariates
+
+season_env <- daily %>%
+group_by(Ring, Camera, season_start_year, season_label) %>%
+summarise(
+SoilWC_mean = mean(SoilWC_daily, na.rm = TRUE),
+Rain_total  = sum(Rain_daily, na.rm = TRUE),
+PAR_mean    = mean(PAR_daily, na.rm = TRUE),
+Tair_mean   = mean(Tair_daily, na.rm = TRUE),
+.groups     = "drop"
+)
+
+pheno <- summary_tbl %>%
+left_join(season_env, by = c("Ring","Camera","season_start_year","season_label")) %>%
+mutate(ring_type = factor(if_else(Ring %in% c(1,4), "Elevated", "Ambient"),
+levels = c("Ambient","Elevated"))) %>%
+filter(is.finite(peak_gcc), !is.na(duration_days), !is.na(onset_doy))
+
+# --- P detection (column or mapping)
+
+cand <- intersect(c("P_treat","P","Phosphorus","Pfert","P_treatment"), names(df))
+p_col <- if (length(cand) == 0) NULL else cand[1]
+
+to_binary <- function(x) {
+if (is.numeric(x) || is.logical(x)) return(as.numeric(x) > 0)
+s <- tolower(trimws(as.character(x)))
+true_vals  <- c("y","yes","true","1","p","p+","treated","fert","fertilized","plus")
+false_vals <- c("n","no","false","0","p-","control","unfert","unfertilized","minus")
+out <- rep(NA_real_, length(s))
+out[s %in% true_vals]  <- 1
+out[s %in% false_vals] <- 0
+as.numeric(out)
+}
+
+if (!is.null(p_col)) {
+p_season <- df %>%
+transmute(Ring, Camera, date_local, P_raw = .data[[p_col]]) %>%
+mutate(P_bin = to_binary(P_raw)) %>%
+mutate(
+season_start_year = if_else(month(date_local) >= 6L, year(date_local), year(date_local) - 1L),
+season_label      = glue("{season_start_year}–{season_start_year + 1}")
+) %>%
+group_by(Ring, Camera, season_start_year, season_label) %>%
+summarise(P_treat = as.numeric(mean(P_bin, na.rm = TRUE) > 0.5), .groups = "drop")
+pheno <- pheno %>% left_join(p_season, by = c("Ring","Camera","season_start_year","season_label"))
+} else if (length(P_MAP)) {
+pheno <- pheno %>% mutate(P_treat = NA_real_)
+keyed <- names(P_MAP)[grepl("^[0-9]+*[0-9]+$", names(P_MAP))]
+if (length(keyed)) {
+for (k in keyed) {
+parts <- strsplit(k, "*")[[1]]
+r <- as.integer(parts[1]); sy <- as.integer(parts[2])
+pheno$P_treat[pheno$Ring == r & pheno$season_start_year == sy] <- as.numeric(P_MAP[[k]])
+}
+}
+ring_only <- names(P_MAP)[grepl("^[0-9]+$", names(P_MAP))]
+if (length(ring_only)) {
+for (r in ring_only) {
+pheno$P_treat[pheno$Ring == as.integer(r) & is.na(pheno$P_treat)] <- as.numeric(P_MAP[[r]])
+}
+}
+} else {
+pheno <- pheno %>% mutate(P_treat = NA_real_)
+}
+
+pheno <- pheno %>%
+mutate(P_fac = factor(case_when(
+is.na(P_treat) ~ "Unknown",
+P_treat > 0    ~ "P+",
+TRUE           ~ "P-"
+), levels = c("P-","P+","Unknown")))
+
+# save tidy seasonal table
+
+readr::write_csv(pheno, file.path(OUT_DIR, "phenology_metrics.csv"))
+
+```
+```{r}
+
+
+need_objs <- c("pheno","daily","THR_FRAC","OUT_DIR","FIG_DIR")
+if (!all(vapply(need_objs, exists, logical(1)))) {
+stop("Please run the setup_build chunk first (to create 'pheno', 'daily', 'THR_FRAC', 'OUT_DIR', 'FIG_DIR').")
+}
+
+library(ggplot2)
+library(dplyr)
+library(glue)
+library(scales)
+library(tidyr)
+library(patchwork)
+library(purrr)
+
+
+safe_cor_tidy <- function(dat, vars_left, vars_right, lab_right, title_tag) {
+if (nrow(dat) < 3) return(NULL)
+
+
+keep <- intersect(c(vars_left, vars_right), names(dat))
+dat2 <- dat[, keep, drop = FALSE]
+if (ncol(dat2) < 2) return(NULL)
+
+
+if (sum(complete.cases(dat2)) < 3) return(NULL)
+
+out <- try({
+M <- stats::cor(dat2[, c(vars_left, vars_right), drop = FALSE],
+use = "pairwise.complete.obs")
+# ensure dimnames exist
+colnames(M) <- colnames(dat2[, c(vars_left, vars_right), drop = FALSE])
+rownames(M) <- colnames(M)
+as_tibble(as.table(M), .name_repair = "minimal") |>
+rename(var1 = Var1, var2 = Var2, value = n) |>
+filter(var1 %in% vars_left, var2 %in% vars_right) |>
+mutate(var2 = dplyr::recode(var2, !!!lab_right))
+}, silent = TRUE)
+
+if (inherits(out, "try-error") || is.null(out) || nrow(out) == 0) return(NULL)
+
+ggplot(out, aes(var2, var1, fill = value)) +
+geom_tile() +
+geom_text(aes(label = sprintf("%.2f", value)), colour = "white", fontface = 2) +
+scale_fill_viridis_c(option = "C", limits = c(-1, 1)) +
+labs(title = title_tag, x = NULL, y = NULL, fill = "r") +
+theme_minimal(base_size = 12)
+}
+
+
+
+auto_height <- function(n_seasons, nrow_per_season = 0.35, min_h = 3.5) {
+max(min_h, n_seasons * nrow_per_season)
+}
+
+
+origin <- as.Date("2000-06-01")
+
+gantt_df <- pheno %>%
+filter(!is.na(start_date), !is.na(end_date)) %>%
+mutate(
+anchor        = as.Date(glue("{season_start_year}-06-01")),
+start_within  = origin + as.integer(as.Date(start_date) - anchor),
+end_within    = origin + as.integer(as.Date(end_date)   - anchor)
+)
+
+for (r in sort(unique(gantt_df$Ring))) {
+sub <- gantt_df %>%
+filter(Ring == r) %>%
+arrange(desc(season_start_year), Camera) %>%
+mutate(season_f = factor(season_label, levels = rev(unique(season_label))))
+
+if (nrow(sub) == 0) next
+
+p_peakwin <- ggplot(sub, aes(y = season_f)) +
+geom_segment(aes(x = start_within, xend = end_within, yend = season_f, colour = Camera),
+linewidth = 4, alpha = .9) +
+geom_text(aes(x = start_within + (end_within - start_within)/2,
+label = paste0(duration_days, " d")),
+colour = "white", fontface = 2, size = 2.8) +
+scale_x_date(date_breaks = "1 month", date_labels = "%b",
+limits = c(origin, origin + 365)) +
+facet_wrap(~ Camera, ncol = 2, scales = "fixed") +
+labs(title = glue("Peak Window by Season (Jun→May) — Ring {r} (≥{round(THR_FRAC*100)}% of max GCC)"),
+x = "Within-season month", y = "Season") +
+theme_minimal(base_size = 12) +
+theme(legend.position = "none",
+strip.text = element_text(face = "bold"))
+
+print(p_peakwin)
+png_h <- auto_height(length(unique(sub$season_label)))
+ggsave(file.path(FIG_DIR, glue("peak_window_ring_{r}.png")),
+p_peakwin, width = 10, height = png_h, dpi = 220)
+}
+
+
+tim <- pheno %>%
+transmute(season = season_start_year,
+ring_type,
+Ring  = factor(Ring),
+onset_doy = pmax(0, onset_doy),
+peak_doy  = pmax(0, as.integer(as.Date(peak_date) -
+as.Date(glue("{season_start_year}-06-01"))) + 1L))
+
+for (r in levels(tim$Ring)) {
+sub <- tim %>% filter(Ring == r)
+if (nrow(sub) == 0) next
+
+
+p_timing <- ggplot(sub, aes(x = season)) +
+geom_segment(aes(y = onset_doy, yend = peak_doy, xend = season),
+linewidth = 1.1, alpha = .85, colour = "grey40") +
+geom_point(aes(y = onset_doy), size = 2.2, colour = "#1f77b4") +
+geom_point(aes(y = peak_doy),  size = 2.2, colour = "#d62728") +
+scale_x_continuous(breaks = pretty_breaks(n = 8)) +
+facet_wrap(~ ring_type, nrow = 1) +
+labs(title = glue("Phenology timing: onset → peak DOY (Ring {r})"),
+x = "Season start year", y = "Day of year") +
+theme_minimal(base_size = 12)
+
+print(p_timing)
+ggsave(file.path(FIG_DIR, glue("onset_to_peak_ring_{r}.png")),
+p_timing, width = 10, height = 4.2, dpi = 220)
+}
+
+p_box <- pheno %>%
+transmute(Ring = factor(Ring),
+Camera = factor(Camera),
+Peak = peak_gcc, Onset = onset_doy, Duration = duration_days) %>%
+pivot_longer(c(Peak, Onset, Duration), names_to = "Metric", values_to = "Value") %>%
+ggplot(aes(Camera, Value, fill = Camera)) +
+geom_boxplot(outlier.shape = 21, alpha = .9) +
+facet_grid(Metric ~ Ring, scales = "free_y") +
+theme_minimal(base_size = 13) +
+theme(legend.position = "none") +
+labs(title = "Phenology metrics by Camera within each Ring", x = "Camera", y = NULL)
+
+print(p_box)
+ggsave(file.path(FIG_DIR, "boxplots_metrics_by_camera.png"),
+p_box, width = 10.5, height = 7, dpi = 220)
+
+
+clim_cols <- c("SoilWC_mean","Rain_total","PAR_mean","Tair_mean")
+labeler   <- c(SoilWC_mean="Soil moisture", Rain_total="Rain (sum)",
+PAR_mean="PAR", Tair_mean="Tair")
+
+plots_prepost <- list()
+if (any(pheno$P_fac == "P-", na.rm = TRUE)) {
+plots_prepost$`Pre-P` <- safe_cor_tidy(filter(pheno, P_fac == "P-"),
+vars_left  = "peak_gcc",
+vars_right = clim_cols,
+lab_right  = labeler,
+title_tag  = "Correlation: Peak GCC vs climate — Pre-P")
+}
+if (any(pheno$P_fac == "P+", na.rm = TRUE)) {
+plots_prepost$`Post-P` <- safe_cor_tidy(filter(pheno, P_fac == "P+"),
+vars_left  = "peak_gcc",
+vars_right = clim_cols,
+lab_right  = labeler,
+title_tag  = "Correlation: Peak GCC vs climate — Post-P")
+}
+plots_prepost <- purrr::compact(plots_prepost)
+
+if (length(plots_prepost)) {
+p_corr <- wrap_plots(plots_prepost, nrow = 1, guides = "collect")
+print(p_corr)
+ggsave(file.path(FIG_DIR, "corr_peakGCC_pre_post_P.png"),
+p_corr, width = 10, height = 4, dpi = 220)
+} else {
+message("No usable P groups for pre/post-P correlation heatmaps.")
+}
+
+win <- daily %>%
+inner_join(pheno %>% select(Ring, Camera, season_start_year, season_label, start_date, end_date),
+by = c("Ring","Camera","season_start_year","season_label")) %>%
+filter(!is.na(start_date), !is.na(end_date),
+date_local >= start_date, date_local <= end_date)
+
+win_cov <- win %>%
+group_by(Ring, Camera, season_start_year, season_label) %>%
+summarise(
+SoilWC_win = mean(SoilWC_daily, na.rm = TRUE),
+Rain_win   = sum(Rain_daily, na.rm = TRUE),
+PAR_win    = mean(PAR_daily, na.rm = TRUE),
+Tair_win   = mean(Tair_daily, na.rm = TRUE),
+.groups    = "drop"
+) %>%
+left_join(pheno %>% select(Ring, Camera, season_start_year, season_label, ring_type, P_fac, peak_gcc),
+by = c("Ring","Camera","season_start_year","season_label"))
+
+climW_cols <- c("SoilWC_win","Rain_win","PAR_win","Tair_win")
+labelW     <- c(SoilWC_win="Soil moisture", Rain_win="Rain (win)",
+PAR_win="PAR (win)", Tair_win="Tair (win)")
+
+plotsW <- list(
+Ambient  = safe_cor_tidy(filter(win_cov, ring_type == "Ambient"),
+vars_left  = "peak_gcc",
+vars_right = climW_cols,
+lab_right  = labelW,
+title_tag  = "Inside peak window — Ambient CO₂"),
+Elevated = safe_cor_tidy(filter(win_cov, ring_type == "Elevated"),
+vars_left  = "peak_gcc",
+vars_right = climW_cols,
+lab_right  = labelW,
+title_tag  = "Inside peak window — Elevated CO₂")
+) |> purrr::compact()
+
+if (length(plotsW)) {
+pW <- wrap_plots(plotsW, nrow = 1, guides = "collect")
+print(pW)
+ggsave(file.path(FIG_DIR, "corr_peak_window_CO2.png"),
+pW, width = 10, height = 4, dpi = 220)
+} else {
+message("Not enough data for inside-window correlation heatmaps.")
+}
+
+if (any(pheno$P_fac != "Unknown", na.rm = TRUE)) {
+tab <- pheno %>%
+filter(P_fac != "Unknown") %>%
+group_by(ring_type, P_fac) %>%
+summarise(val = mean(peak_gcc, na.rm = TRUE), .groups = "drop")
+
+p_hp <- ggplot(tab, aes(P_fac, ring_type, fill = val)) +
+geom_tile() +
+geom_text(aes(label = sprintf("%.3f", val)), colour = "white", fontface = 2) +
+scale_fill_viridis_c(option = "C") +
+labs(title = "Mean Peak GCC — CO₂ × P",
+x = "Phosphorus", y = "CO₂ treatment", fill = "Peak") +
+theme_minimal(base_size = 12)
+print(p_hp)
+ggsave(file.path(FIG_DIR, "heatmap_CO2xP_peak.png"),
+p_hp, width = 9, height = 4.5, dpi = 220)
+}
+
+# quick OLS (saved to text)
+
+stats_df <- pheno %>% mutate(Ring = factor(Ring), Camera = factor(Camera))
+fit_and_save <- function(formula, name){
+m <- lm(as.formula(formula), data = stats_df)
+readr::write_lines(capture.output(summary(m)),
+file.path(OUT_DIR, paste0("OLS_", name, ".txt")))
+invisible(m)
+}
+fit_and_save("peak_gcc ~ ring_type + Camera + SoilWC_mean + Rain_total + PAR_mean + Tair_mean", "Peak_CO2")
+if (any(stats_df$P_fac != "Unknown", na.rm = TRUE)) {
+fit_and_save("peak_gcc ~ ring_type * P_fac + Camera + SoilWC_mean + Rain_total + PAR_mean + Tair_mean",
+"Peak_CO2xP")
+}
+
+cat("\nSaved clean figures to: ", normalizePath(FIG_DIR), "\n")
+
+```
+
+
